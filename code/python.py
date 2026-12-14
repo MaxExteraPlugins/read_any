@@ -2,7 +2,7 @@ __id__ = "read_any"
 __name__ = "Read Any"
 __description__ = "Позволяет прочитать выбранные чаты одной кнопкой или автоматически. Добавляйте чаты через меню трех точек в чате (⋮ → Плагины). Управляйте через настройки плагина."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.8.4"
+__version__ = "1.8.5"
 __min_version__ = "12.10.6"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.3.3"
@@ -34,14 +34,14 @@ def _is_home_dialogs(fragment):
         if class_name != "org.telegram.ui.DialogsActivity":
             return False
         try:
-            folder_id = int(fragment.folderId)
-            if folder_id != 0:
+            folder_id = get_private_field(fragment, "folderId")
+            if folder_id is not None and int(folder_id) != 0:
                 return False
         except Exception:
             pass
         try:
-            only_select = bool(fragment.onlySelect)
-            if only_select:
+            only_select = get_private_field(fragment, "onlySelect")
+            if bool(only_select):
                 return False
         except Exception:
             pass
@@ -67,6 +67,14 @@ def _has_sliding_fragment(fragment):
 
 
 def _find_home_fragment():
+    try:
+        LaunchActivity = jclass("org.telegram.ui.LaunchActivity")
+        if hasattr(LaunchActivity, "getLastFragmentIncludeMainTabs"):
+            f = LaunchActivity.getLastFragmentIncludeMainTabs()
+            if f is not None and _is_home_dialogs(f):
+                return f
+    except Exception:
+        pass
     try:
         f = get_last_fragment()
         if f is not None and _is_home_dialogs(f):
@@ -269,12 +277,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -299,19 +322,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -334,30 +366,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -413,7 +449,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -476,25 +512,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -575,26 +593,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -608,7 +608,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -623,7 +624,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -638,11 +639,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -650,7 +652,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -662,7 +663,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -703,7 +707,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -767,10 +771,14 @@ class ReadAnyPlugin(BasePlugin):
         self._author_helper.on_load()
         self._observer = None
         self._observer_registered = False
+        self._obs_account = None
+        self._selected_chats_cache = None
         self._injected_btn = None
         self._home_fragment_ref = None
         self._alive = True
         self._sliding_open = False
+        self._sliding_watcher_active = False
+        self._actionbar_hooks_installed = False
         self._inject_gen = 0
 
         if self.get_setting("show_in_actionbar", False):
@@ -796,37 +804,77 @@ class ReadAnyPlugin(BasePlugin):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
         self._alive = False
+        self._sliding_watcher_active = False
         self._inject_gen += 1
         self._stop_auto_read()
+        self._remove_actionbar_button()
+        self._selected_chats_cache = None
         self._injected_btn = None
         self._home_fragment_ref = None
 
-    def _setup_actionbar_hooks(self):
-        try:
-            dialogs_clazz = find_class("org.telegram.ui.DialogsActivity")
-            if dialogs_clazz:
-                try:
-                    self.hook_all_methods(dialogs_clazz, "createView", DialogsCreateViewHook(self))
-                except Exception:
-                    pass
-                try:
-                    self.hook_all_methods(dialogs_clazz, "onResume", DialogsResumeHook(self))
-                except Exception:
-                    pass
-                try:
-                    self.hook_all_methods(dialogs_clazz, "onBecomeFullyVisible", DialogsFullyVisibleHook(self))
-                except Exception:
-                    pass
-        except Exception:
-            pass
+    def _remove_actionbar_button(self):
+        frag_ref = getattr(self, "_home_fragment_ref", None)
+        btn_ref = getattr(self, "_injected_btn", None)
+        self._injected_btn = None
 
-        try:
-            rsc_clazz = find_class("org.telegram.ui.RightSlidingDialogContainer")
-            if rsc_clazz:
-                self.hook_all_methods(rsc_clazz, "presentFragment", SlidingPresentHook(self))
-                self.hook_all_methods(rsc_clazz, "finishPreview", SlidingFinishPreviewHook(self))
-        except Exception:
-            pass
+        def do_remove():
+            try:
+                frag = frag_ref or _find_home_fragment()
+                if frag is not None:
+                    ab = frag.getActionBar()
+                    if ab is not None:
+                        menu = ab.createMenu()
+                        if menu is not None:
+                            item = menu.getItem(BUTTON_ID)
+                            if item is not None:
+                                menu.removeView(item)
+            except Exception:
+                pass
+            try:
+                if btn_ref is not None:
+                    parent = btn_ref.getParent()
+                    if parent is not None:
+                        parent.removeView(btn_ref)
+            except Exception:
+                pass
+
+        run_on_ui_thread(do_remove)
+
+    def _on_actionbar_toggle(self, enabled: bool):
+        if enabled:
+            self._setup_actionbar_hooks()
+        else:
+            self._inject_gen += 1
+            self._remove_actionbar_button()
+
+    def _setup_actionbar_hooks(self):
+        if not getattr(self, "_actionbar_hooks_installed", False):
+            try:
+                dialogs_clazz = find_class("org.telegram.ui.DialogsActivity")
+                if dialogs_clazz:
+                    try:
+                        self.hook_all_methods(dialogs_clazz, "createView", DialogsCreateViewHook(self))
+                    except Exception:
+                        pass
+                    try:
+                        self.hook_all_methods(dialogs_clazz, "onResume", DialogsResumeHook(self))
+                    except Exception:
+                        pass
+                    try:
+                        self.hook_all_methods(dialogs_clazz, "onBecomeFullyVisible", DialogsFullyVisibleHook(self))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            try:
+                rsc_clazz = find_class("org.telegram.ui.RightSlidingDialogContainer")
+                if rsc_clazz:
+                    self.hook_all_methods(rsc_clazz, "presentFragment", SlidingPresentHook(self))
+                    self.hook_all_methods(rsc_clazz, "finishPreview", SlidingFinishPreviewHook(self))
+            except Exception:
+                pass
+            self._actionbar_hooks_installed = True
 
         self._start_inject_loop()
 
@@ -869,12 +917,18 @@ class ReadAnyPlugin(BasePlugin):
         self._start_sliding_watcher()
 
     def _start_sliding_watcher(self):
+        if getattr(self, "_sliding_watcher_active", False):
+            return
+        self._sliding_watcher_active = True
+
         def watch():
             if not self._alive:
+                self._sliding_watcher_active = False
                 return
             frag = self._home_fragment_ref
             if frag is None:
                 self._sliding_open = False
+                self._sliding_watcher_active = False
                 return
             if _has_sliding_fragment(frag):
                 self._sliding_open = True
@@ -888,6 +942,7 @@ class ReadAnyPlugin(BasePlugin):
                 run_on_ui_thread(watch, 300)
             else:
                 self._sliding_open = False
+                self._sliding_watcher_active = False
                 try:
                     btn = self._injected_btn
                     if btn is not None and self.get_setting("show_in_actionbar", False):
@@ -952,14 +1007,22 @@ class ReadAnyPlugin(BasePlugin):
         return int(key), None
 
     def _get_selected_chats(self) -> dict:
+        cache = getattr(self, "_selected_chats_cache", None)
+        if cache is not None:
+            return cache
         raw = self.get_setting("selected_chats", "{}")
         try:
-            return json.loads(raw) if isinstance(raw, str) else raw
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(parsed, dict):
+                parsed = {}
         except Exception:
-            return {}
+            parsed = {}
+        self._selected_chats_cache = parsed
+        return parsed
 
     def _save_selected_chats(self, chats: dict):
-        self.set_setting("selected_chats", json.dumps(chats), reload_settings=True)
+        self._selected_chats_cache = dict(chats)
+        self.set_setting("selected_chats", json.dumps(self._selected_chats_cache), reload_settings=True)
 
     def _add_chat(self, dialog_id: int, name: str, chat_type: str = "chat",
                   topic_id=None, topic_name: str = ""):
@@ -1134,7 +1197,7 @@ class ReadAnyPlugin(BasePlugin):
                     dialog_id = int(args[0])
                     if len(args) > 2 and args[2]:
                         return
-                    plugin._auto_read_for_dialog(dialog_id)
+                    plugin._auto_read_for_dialog(dialog_id, account)
                 except Exception:
                     pass
 
@@ -1144,10 +1207,12 @@ class ReadAnyPlugin(BasePlugin):
         if self._observer_registered:
             return
         try:
-            NC = jclass("org.telegram.messenger.NotificationCenter")
+            from org.telegram.messenger import NotificationCenter as NC, UserConfig
+            acc = int(UserConfig.selectedAccount)
             self._observer = self._create_observer()
-            nc = get_notification_center()
+            nc = NC.getInstance(acc)
             nc.addObserver(self._observer, NC.didReceiveNewMessages)
+            self._obs_account = acc
             self._observer_registered = True
             self._read_selected_silent()
         except Exception:
@@ -1157,29 +1222,36 @@ class ReadAnyPlugin(BasePlugin):
         if not self._observer_registered or self._observer is None:
             return
         try:
-            NC = jclass("org.telegram.messenger.NotificationCenter")
-            nc = get_notification_center()
-            nc.removeObserver(self._observer, NC.didReceiveNewMessages)
+            from org.telegram.messenger import NotificationCenter as NC
+            acc = getattr(self, "_obs_account", None)
+            nc = NC.getInstance(acc) if acc is not None else get_notification_center()
+            if nc is not None:
+                nc.removeObserver(self._observer, NC.didReceiveNewMessages)
         except Exception:
             pass
         self._observer = None
+        self._obs_account = None
         self._observer_registered = False
 
-    def _auto_read_for_dialog(self, dialog_id):
+    def _auto_read_for_dialog(self, dialog_id, account=None):
         try:
             chats = self._get_selected_chats()
-            mc = get_messages_controller()
+            if account is not None:
+                from org.telegram.messenger import MessagesController
+                mc = MessagesController.getInstance(int(account))
+            else:
+                mc = get_messages_controller()
             if mc is None:
                 return
 
             if self._is_exclude_mode():
-                self._auto_read_for_dialog_exclude(mc, dialog_id, chats)
+                self._auto_read_for_dialog_exclude(mc, dialog_id, chats, account)
             else:
-                self._auto_read_for_dialog_include(mc, dialog_id, chats)
+                self._auto_read_for_dialog_include(mc, dialog_id, chats, account)
         except Exception:
             pass
 
-    def _auto_read_for_dialog_include(self, mc, dialog_id, chats):
+    def _auto_read_for_dialog_include(self, mc, dialog_id, chats, account=None):
         if not chats:
             return
 
@@ -1195,15 +1267,15 @@ class ReadAnyPlugin(BasePlugin):
             return
 
         prefix = did_str + ":"
-        for key, info in chats.items():
+        for key, info in list(chats.items()):
             if key.startswith(prefix):
                 _, topic_id = self._parse_key(key)
                 if topic_id:
                     run_on_ui_thread(
-                        lambda tid=topic_id: self._read_single_topic(mc, dialog_id, tid)
+                        lambda tid=topic_id: self._read_single_topic(mc, dialog_id, tid, account)
                     )
 
-    def _auto_read_for_dialog_exclude(self, mc, dialog_id, chats):
+    def _auto_read_for_dialog_exclude(self, mc, dialog_id, chats, account=None):
         did_str = str(dialog_id)
 
         if did_str in chats:
@@ -1214,7 +1286,7 @@ class ReadAnyPlugin(BasePlugin):
 
         excluded_topics = {}
         prefix = did_str + ":"
-        for key in chats:
+        for key in list(chats.keys()):
             if key.startswith(prefix):
                 _, topic_id = self._parse_key(key)
                 if topic_id:
@@ -1222,7 +1294,7 @@ class ReadAnyPlugin(BasePlugin):
 
         if excluded_topics:
             run_on_ui_thread(
-                lambda: self._read_forum_except_topics(mc, dialog_id, excluded_topics)
+                lambda: self._read_forum_except_topics(mc, dialog_id, excluded_topics, account)
             )
         else:
             dialog = mc.dialogs_dict.get(dialog_id)
@@ -1328,11 +1400,13 @@ class ReadAnyPlugin(BasePlugin):
                 return
 
             chats = self._get_selected_chats()
-            dialogs_list = mc.allDialogs
+            dialogs_list = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else get_private_field(mc, "allDialogs")
+            if dialogs_list is None:
+                return
 
             excluded_dids = set()
             excluded_topics = {}
-            for key, info in chats.items():
+            for key, info in list(chats.items()):
                 did, topic_id = self._parse_key(key)
                 if topic_id:
                     if did not in excluded_topics:
@@ -1344,6 +1418,10 @@ class ReadAnyPlugin(BasePlugin):
             for i in range(dialogs_list.size()):
                 try:
                     dialog = dialogs_list.get(i)
+                    if (getattr(dialog, "unread_count", 0) == 0
+                            and getattr(dialog, "unread_mentions_count", 0) == 0
+                            and not getattr(dialog, "unread_mark", False)):
+                        continue
                     did = int(dialog.id)
 
                     if did in excluded_dids:
@@ -1472,11 +1550,13 @@ class ReadAnyPlugin(BasePlugin):
                 return
 
             chats = self._get_selected_chats()
-            dialogs_list = mc.allDialogs
+            dialogs_list = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else get_private_field(mc, "allDialogs")
+            if dialogs_list is None:
+                return
 
             excluded_dids = set()
             excluded_topics = {}
-            for key, info in chats.items():
+            for key, info in list(chats.items()):
                 did, topic_id = self._parse_key(key)
                 if topic_id:
                     if did not in excluded_topics:
@@ -1491,6 +1571,10 @@ class ReadAnyPlugin(BasePlugin):
             for i in range(dialogs_list.size()):
                 try:
                     dialog = dialogs_list.get(i)
+                    if (getattr(dialog, "unread_count", 0) == 0
+                            and getattr(dialog, "unread_mentions_count", 0) == 0
+                            and not getattr(dialog, "unread_mark", False)):
+                        continue
                     did = int(dialog.id)
 
                     if did in excluded_dids:
@@ -1542,7 +1626,7 @@ class ReadAnyPlugin(BasePlugin):
                 lambda msg=error_msg: BulletinHelper.show_error(f"Ошибка: {msg}")
             )
 
-    def _read_forum_except_topics(self, mc, dialog_id, excluded_topics_map):
+    def _read_forum_except_topics(self, mc, dialog_id, excluded_topics_map, account=None):
         try:
             chat_id = -dialog_id if dialog_id < 0 else dialog_id
             tc = mc.getTopicsController()
@@ -1560,7 +1644,11 @@ class ReadAnyPlugin(BasePlugin):
                 pass
 
             DialogObject = jclass("org.telegram.messenger.DialogObject")
-            ms = get_messages_storage()
+            if account is not None:
+                from org.telegram.messenger import MessagesStorage
+                ms = MessagesStorage.getInstance(int(account))
+            else:
+                ms = get_messages_storage()
 
             for i in range(topics.size()):
                 try:
@@ -1593,7 +1681,7 @@ class ReadAnyPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _read_single_topic(self, mc, dialog_id, topic_id):
+    def _read_single_topic(self, mc, dialog_id, topic_id, account=None):
         chat_id = -dialog_id if dialog_id < 0 else dialog_id
         tc = mc.getTopicsController()
         topic = tc.findTopic(chat_id, topic_id) if tc else None
@@ -1620,7 +1708,11 @@ class ReadAnyPlugin(BasePlugin):
                 msg_date, False, read_topic_id, 0, True, 0
             )
 
-            ms = get_messages_storage()
+            if account is not None:
+                from org.telegram.messenger import MessagesStorage
+                ms = MessagesStorage.getInstance(int(account))
+            else:
+                ms = get_messages_storage()
             if ms:
                 ms.updateRepliesMaxReadId(
                     chat_id, read_topic_id, top_msg, 0, True
@@ -1690,7 +1782,7 @@ class ReadAnyPlugin(BasePlugin):
                 key="show_in_drawer",
                 text="Боковое меню",
                 default=True,
-                icon="msg_menu",
+                icon="msg_list",
                 on_change=self._on_drawer_toggle,
             )
         )
@@ -1699,8 +1791,8 @@ class ReadAnyPlugin(BasePlugin):
                 key="show_in_actionbar",
                 text="Главный экран",
                 default=False,
-                subtext="Требуется перезагрузка плагина при включении",
-                icon="msg_header",
+                icon="msg_pin",
+                on_change=self._on_actionbar_toggle,
             )
         )
         items.append(Divider())
@@ -1762,11 +1854,5 @@ class ReadAnyPlugin(BasePlugin):
             items.append(Divider(text="Будут прочитаны ВСЕ чаты кроме указанных выше. Добавляйте исключения через меню (⋮) внутри нужного чата или топика"))
         else:
             items.append(Divider(text="Добавляйте чаты через меню (⋮) внутри нужного чата или топика"))
-
-        if hasattr(self, "_author_helper"):
-
-
-            return self._author_helper.prepend_settings(items)
-
 
         return items
